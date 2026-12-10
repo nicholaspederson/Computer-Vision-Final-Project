@@ -51,7 +51,13 @@ python3 analysis.py data/trials.csv --figure output/comparison.png
 
 ## Vision Method Status
 
-The included live estimate is an explicitly labeled OpenCV Haar/pupil fallback. It is suitable for smoke testing and directional development, not as a claim of ETH-XGaze/3DDFA accuracy. The project structure distinguishes the published-method stage from the control-policy layer: replace `OpenCVEstimator` in `vision.py` with released ETH-XGaze and 3DDFA_V2 adapters once their checkpoints and licensed dependencies are available.
+The included live estimate runs the supplied ETH-XGaze and 3DDFA_V2 checkpoints locally:
+
+- `ckpt/epoch_24_ckpt.pth.tar` provides the ETH-XGaze ResNet-50 gaze estimate.
+- `weights/resnet22.onnx` provides 3DDFA_V2 3DMM parameters and head-pose estimation.
+- OpenCV Haar detection supplies the face box used for both model crops.
+
+The ETH-XGaze normalization is based on the released normalization code and a webcam-sized camera matrix because no calibrated camera intrinsics file is supplied. The head-pose result and gaze estimate should therefore be treated as proof-of-concept estimates until calibration with the actual webcam is complete.
 
 The plan's key contribution is the separate calibration and control implementation:
 

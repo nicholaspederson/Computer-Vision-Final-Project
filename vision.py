@@ -1,4 +1,4 @@
-"""OpenCV vision estimates and adapter points for optional recent gaze/pose models."""
+"""ETH-XGaze and 3DDFA_V2 vision estimates used by the application."""
 
 from __future__ import annotations
 
@@ -7,6 +7,14 @@ from typing import Optional
 
 import cv2
 import numpy as np
+import pickle
+from pathlib import Path
+
+import onnxruntime as ort
+import torch
+import torch.nn as nn
+
+from eth_xgaze_resnet import resnet50
 
 
 @dataclass
@@ -20,25 +28,37 @@ class Estimate:
 
 
 class OpenCVEstimator:
-    """Face/eye/pupil fallback. ETH-XGaze and 3DDFA are adapter hooks only."""
+    """Runs ETH-XGaze for gaze and 3DDFA_V2 for head pose."""
 
     def __init__(self) -> None:
+        root = Path(__file__).resolve().parent
+        self.root = root
         cascade_dir = cv2.data.haarcascades
         self.face_detector = cv2.CascadeClassifier(cascade_dir + "haarcascade_frontalface_default.xml")
-        self.eye_detector = cv2.CascadeClassifier(cascade_dir + "haarcascade_eye.xml")
+        self.pose_session = ort.InferenceSession(
+            str(root / "weights" / "resnet22.onnx"),
+            providers=["CPUExecutionProvider"],
+        )
+        with open(root / "weights" / "param_mean_std_62d_120x120.pkl", "rb") as handle:
+            pose_norm = pickle.load(handle)
+        self.pose_mean = np.asarray(pose_norm["mean"], dtype=np.float32)
+        self.pose_std = np.asarray(pose_norm["std"], dtype=np.float32)
+        self.face_model = np.loadtxt(str(root / "weights" / "face_model.txt"))
+        self.gaze_model_device = self._device()
+        self.gaze_model = GazeNetwork().to(self.gaze_model_device)
+        checkpoint = torch.load(
+            str(root / "ckpt" / "epoch_24_ckpt.pth.tar"),
+            map_location=self._device(),
+        )
+        state = checkpoint["model_state"] if isinstance(checkpoint, dict) else checkpoint
+        self.gaze_model.load_state_dict(state, strict=True)
+        self.gaze_model.eval()
 
     @staticmethod
-    def pupil_centroid(eye: np.ndarray) -> np.ndarray:
-        gray = cv2.cvtColor(eye, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)
-        _, dark = cv2.threshold(gray, 55, 255, cv2.THRESH_BINARY_INV)
-        moments = cv2.moments(dark)
-        if moments["m00"] > 0:
-            cx = moments["m10"] / moments["m00"]
-            cy = moments["m01"] / moments["m00"]
-            return np.array([cx, cy], dtype=np.float32)
-        h, w = gray.shape
-        return np.array([w * 0.5, h * 0.5], dtype=np.float32)
+    def _device() -> torch.device:
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
 
     def estimate(self, frame: np.ndarray) -> Estimate:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -46,34 +66,24 @@ class OpenCVEstimator:
         faces = self.face_detector.detectMultiScale(gray, 1.15, 5, minSize=(100, 100))
         if len(faces) == 0:
             return Estimate()
-
         x, y, w, h = max(faces, key=lambda box: box[2] * box[3])
-        face_gray = gray[y:y+h, x:x+w]
-        eyes = self.eye_detector.detectMultiScale(face_gray, 1.12, 4, minSize=(20, 20))
+        box = (int(x), int(y), int(x + w), int(y + h))
 
+        yaw, pitch = self._estimate_pose(frame, box)
+        normalized = self._normalize_eth_face(frame, box)
         gaze_x = 0.0
         gaze_y = 0.0
-        if len(eyes) >= 2:
-            centers = []
-            ratios = []
-            for ex, ey, ew, eh in eyes[:4]:
-                eye = frame[y+ey:y+ey+eh, x+ex:x+ex+ew]
-                if eye.size == 0:
-                    continue
-                pupil = self.pupil_centroid(eye)
-                cx = np.clip((pupil[0] / ew - 0.5) * 2.0, -1.0, 1.0)
-                cy = np.clip((pupil[1] / eh - 0.5) * 2.0, -1.0, 1.0)
-                ratios.append([cx, cy])
-                centers.append([ex + ew * 0.5, ey + eh * 0.5])
-            if ratios:
-                gaze_x = float(np.mean([r[0] for r in ratios]))
-                gaze_y = float(np.mean([r[1] for r in ratios]))
+        if normalized is not None:
+            rgb = cv2.cvtColor(normalized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            tensor = torch.from_numpy(rgb.transpose(2, 0, 1).copy()).unsqueeze(0)
+            mean = torch.tensor([0.485, 0.456, 0.406], device=self.gaze_model_device).view(1, 3, 1, 1)
+            std = torch.tensor([0.229, 0.224, 0.225], device=self.gaze_model_device).view(1, 3, 1, 1)
+            tensor = ((tensor.to(self.gaze_model_device) - mean) / std)
+            with torch.no_grad():
+                pitchyaw = self.gaze_model(tensor)[0].detach().cpu().numpy()
+            gaze_y = float(pitchyaw[0])
+            gaze_x = float(pitchyaw[1])
 
-        frame_w = frame.shape[1]
-        face_center_x = (x + w * 0.5) / frame_w
-        yaw = (face_center_x - 0.5) * 70.0
-        face_center_y = (y + h * 0.5) / frame.shape[0]
-        pitch = (0.5 - face_center_y) * 45.0
         return Estimate(
             valid=True,
             gaze_x=gaze_x,
@@ -82,3 +92,97 @@ class OpenCVEstimator:
             pitch=float(pitch),
             face_box=(int(x), int(y), int(w), int(h)),
         )
+
+    def _estimate_pose(self, frame: np.ndarray, box: tuple[int, int, int, int]) -> tuple[float, float]:
+        left, top, right, bottom = box
+        old_size = (right - left + bottom - top) / 2.0
+        center_x = right - (right - left) / 2.0
+        center_y = bottom - (bottom - top) / 2.0 + old_size * 0.14
+        size = int(old_size * 1.58)
+        sx = int(center_x - size / 2.0)
+        sy = int(center_y - size / 2.0)
+        ex = sx + size
+        ey = sy + size
+        crop = np.zeros((size, size, 3), dtype=np.uint8)
+        src_x0, src_y0 = max(sx, 0), max(sy, 0)
+        src_x1, src_y1 = min(ex, frame.shape[1]), min(ey, frame.shape[0])
+        dst_x0, dst_y0 = src_x0 - sx, src_y0 - sy
+        if src_x1 > src_x0 and src_y1 > src_y0:
+            crop[dst_y0:dst_y0 + src_y1-src_y0, dst_x0:dst_x0 + src_x1-src_x0] = frame[src_y0:src_y1, src_x0:src_x1]
+        crop = cv2.resize(crop, (120, 120), interpolation=cv2.INTER_LINEAR)
+        inp = crop.astype(np.float32).transpose(2, 0, 1)[np.newaxis, ...]
+        inp = (inp - 127.5) / 128.0
+        param = self.pose_session.run(None, {"input": inp})[0].flatten()
+        param = param * self.pose_std + self.pose_mean
+        P = param[:12].reshape(3, 4)
+        t = P[:, 3]
+        r1 = P[0:1, :3] / np.linalg.norm(P[0:1, :3])
+        r2 = P[1:2, :3] / np.linalg.norm(P[1:2, :3])
+        r3 = np.cross(r1, r2)
+        R = np.concatenate((r1, r2, r3), axis=0)
+        rx = np.arcsin(np.clip(R[2, 0], -1.0, 1.0))
+        if abs(R[2, 0]) < 0.998:
+            ry = np.arctan2(R[2, 1] / np.cos(rx), R[2, 2] / np.cos(rx))
+            rz = np.arctan2(R[1, 0] / np.cos(rx), R[0, 0] / np.cos(rx))
+        else:
+            ry = 0.0
+            rz = 0.0
+        yaw = float(rx * 180.0 / np.pi)
+        pitch = float(ry * 180.0 / np.pi)
+        return yaw, pitch
+
+    def _normalize_eth_face(self, frame: np.ndarray, box: tuple[int, int, int, int]) -> Optional[np.ndarray]:
+        left, top, right, bottom = box
+        w, h = frame.shape[1], frame.shape[0]
+        landmarks = np.array([
+            [left + 0.32 * (right-left), top + 0.36 * (bottom-top)],
+            [left + 0.43 * (right-left), top + 0.36 * (bottom-top)],
+            [left + 0.57 * (right-left), top + 0.36 * (bottom-top)],
+            [left + 0.68 * (right-left), top + 0.36 * (bottom-top)],
+            [left + 0.50 * (right-left), top + 0.54 * (bottom-top)],
+            [left + 0.50 * (right-left), top + 0.66 * (bottom-top)],
+        ], dtype=np.float64)
+        face_model = self.face_model[[20, 23, 26, 29, 15, 19], :].astype(np.float64).reshape(6, 1, 3)
+        landmarks_sub = landmarks.astype(np.float64).reshape(6, 1, 2)
+        camera = np.array([[max(w, h) * 1.2, 0, w / 2.0],
+                           [0, max(w, h) * 1.2, h / 2.0],
+                           [0, 0, 1.0]], dtype=np.float64)
+        distortion = np.zeros((4, 1), dtype=np.float64)
+        success, rvec, tvec = cv2.solvePnP(face_model, landmarks_sub, camera, distortion, flags=cv2.SOLVEPNP_EPNP)
+        if not success:
+            return cv2.resize(frame[top:bottom, left:right], (224, 224))
+
+        hR = cv2.Rodrigues(rvec)[0]
+        ht = tvec.reshape(3, 1)
+        Fc = np.dot(hR, face_model.reshape(6, 3).T) + ht
+        two_eye_center = np.mean(Fc[:, 0:4], axis=1).reshape(3, 1)
+        nose_center = np.mean(Fc[:, 4:6], axis=1).reshape(3, 1)
+        face_center = np.mean(np.concatenate((two_eye_center, nose_center), axis=1), axis=1).reshape(3, 1)
+        distance = np.linalg.norm(face_center)
+        z_scale = 600.0 / distance
+        roi_size = (224, 224)
+        camera_norm = np.array([[960.0, 0, roi_size[0] / 2],
+                                [0, 960.0, roi_size[1] / 2],
+                                [0, 0, 1.0]], dtype=np.float64)
+        scale = np.array([[1, 0, 0], [0, 1, 0], [0, 0, z_scale]], dtype=np.float64)
+        hRx = hR[:, 0]
+        forward = (face_center / distance).reshape(3)
+        down = np.cross(forward, hRx)
+        down /= np.linalg.norm(down)
+        right_vec = np.cross(down, forward)
+        right_vec /= np.linalg.norm(right_vec)
+        R = np.c_[right_vec, down, forward].T
+        transform = camera_norm @ scale @ R @ np.linalg.inv(camera)
+        return cv2.warpPerspective(frame, transform, roi_size)
+
+
+class GazeNetwork(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.gaze_network = resnet50(pretrained=True) # was false
+        self.gaze_fc = nn.Sequential(nn.Linear(2048, 2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feature = self.gaze_network(x)
+        feature = feature.view(feature.size(0), -1)
+        return self.gaze_fc(feature)

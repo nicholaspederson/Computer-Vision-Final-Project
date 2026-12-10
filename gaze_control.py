@@ -114,8 +114,8 @@ class MapDemo:
     def pan_for_control(self, mouse_xy: tuple[int, int], dt: float) -> np.ndarray:
         direction = np.zeros(2, dtype=np.float32)
         if self.mode == 1:
-            px = mouse_xy[0] - self.viewport.x
-            py = mouse_xy[1] - self.viewport.y
+            px = mouse_xy[0]
+            py = mouse_xy[1]
             if 0 <= px < self.viewport.width and 0 <= py < self.viewport.height:
                 direction = self.edge_direction(px, py)
                 direction *= 1.0
