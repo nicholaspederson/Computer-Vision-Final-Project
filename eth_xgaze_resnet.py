@@ -1,3 +1,9 @@
+"""ResNet building blocks used as the ETH-XGaze feature extractor.
+
+The project's gaze head consumes the final pooled ResNet-50 features, so
+``ResNet.forward`` intentionally returns features rather than ImageNet class scores.
+"""
+
 import torch.nn as nn
 from torch.utils.model_zoo import load_url as load_state_dict_from_url
 
@@ -8,6 +14,7 @@ __all__ = ['ResNet', 'resnet18', 'resnet34', 'resnet50', 'resnet101',
 
 
 model_urls = {
+    # Optional ImageNet initialization URLs supported by the model factory below.
     'resnet18': 'https://download.pytorch.org/models/resnet18-5c106cde.pth',
     'resnet34': 'https://download.pytorch.org/models/resnet34-333f7ec4.pth',
     'resnet50': 'https://download.pytorch.org/models/resnet50-19c8e357.pth',
@@ -21,17 +28,19 @@ model_urls = {
 
 
 def conv3x3(in_planes, out_planes, stride=1, groups=1, dilation=1):
-    """3x3 convolution with padding"""
+    """Create a padded 3x3 convolution used inside residual blocks."""
     return nn.Conv2d(in_planes, out_planes, kernel_size=3, stride=stride,
                      padding=dilation, groups=groups, bias=False, dilation=dilation)
 
 
 def conv1x1(in_planes, out_planes, stride=1):
-    """1x1 convolution"""
+    """Create a 1x1 convolution for channel projection or spatial downsampling."""
     return nn.Conv2d(in_planes, out_planes, kernel_size=1, stride=stride, bias=False)
 
 
 class BasicBlock(nn.Module):
+    """Two-convolution residual block used by ResNet-18 and ResNet-34."""
+
     expansion = 1
 
     def __init__(self, inplanes, planes, stride=1, downsample=None, groups=1,
@@ -53,6 +62,7 @@ class BasicBlock(nn.Module):
         self.stride = stride
 
     def forward(self, x):
+        # Preserve the input for the identity skip connection.
         identity = x
 
         out = self.conv1(x)
@@ -63,6 +73,7 @@ class BasicBlock(nn.Module):
         out = self.bn2(out)
 
         if self.downsample is not None:
+            # Match channel count and/or spatial size before adding the skip path.
             identity = self.downsample(x)
 
         out += identity
@@ -72,6 +83,8 @@ class BasicBlock(nn.Module):
 
 
 class Bottleneck(nn.Module):
+    """Three-convolution residual block used by deeper ResNet variants."""
+
     expansion = 4
 
     def __init__(self, inplanes, planes, stride=1, downsample=None, groups=1,
@@ -92,6 +105,7 @@ class Bottleneck(nn.Module):
         self.stride = stride
 
     def forward(self, x):
+        # The shortcut bypasses the convolutional branch, preserving information.
         identity = x
 
         out = self.conv1(x)
@@ -115,6 +129,7 @@ class Bottleneck(nn.Module):
 
 
 class ResNet(nn.Module):
+    """Configurable residual network that returns a pooled convolutional feature tensor."""
 
     def __init__(self, block, layers, num_classes=1000, zero_init_residual=False,
                  groups=1, width_per_group=64, replace_stride_with_dilation=None,
@@ -141,6 +156,7 @@ class ResNet(nn.Module):
         self.relu = nn.ReLU(inplace=True)
         self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         self.layer1 = self._make_layer(block, 64, layers[0])
+        # Later stages increase channels while reducing feature-map resolution.
         self.layer2 = self._make_layer(block, 128, layers[1], stride=2,
                                        dilate=replace_stride_with_dilation[0])
         self.layer3 = self._make_layer(block, 256, layers[2], stride=2,
@@ -168,6 +184,7 @@ class ResNet(nn.Module):
                     nn.init.constant_(m.bn2.weight, 0)
 
     def _make_layer(self, block, planes, blocks, stride=1, dilate=False):
+        """Build a residual stage, projecting its first shortcut if dimensions change."""
         norm_layer = self._norm_layer
         downsample = None
         previous_dilation = self.dilation
@@ -192,6 +209,7 @@ class ResNet(nn.Module):
         return nn.Sequential(*layers)
 
     def forward(self, x):
+        """Transform an image batch into a spatially pooled feature tensor."""
         x = self.conv1(x)
         x = self.bn1(x)
         x = self.relu(x)
@@ -203,6 +221,7 @@ class ResNet(nn.Module):
         x = self.layer4(x)
 
         x = self.avgpool(x)
+        # The ImageNet classifier is unused; the gaze-specific head consumes features.
         # x = x.reshape(x.size(0), -1)
         # x = self.fc(x)
 
@@ -210,6 +229,7 @@ class ResNet(nn.Module):
 
 
 def _resnet(arch, block, layers, pretrained, progress, **kwargs):
+    """Construct a ResNet variant and optionally load its ImageNet initialization."""
     model = ResNet(block, layers, **kwargs)
     if pretrained:
         state_dict = load_state_dict_from_url(model_urls[arch],

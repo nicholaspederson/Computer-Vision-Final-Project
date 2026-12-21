@@ -38,6 +38,7 @@ python3 gaze_control.py --camera 0 --edge-zone 90 --dwell 0.35 --ramp 0.80 --upd
 - `V`: Toggle screen recording
 - Left click: Select a visible target
 - `Esc`: Quit
+- Move the mouse to an edge threshold to pan in any mode; in gaze modes, mouse panning takes priority while the pointer is at an edge.
 
 ## Data and Logging
 

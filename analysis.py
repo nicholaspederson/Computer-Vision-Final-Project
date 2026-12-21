@@ -15,11 +15,13 @@ MODE_NAMES = {1: "mouse", 2: "direct_gaze", 3: "dwell_ramp", 4: "dwell_ramp_pose
 
 
 def read_log(path: Path) -> list[dict[str, str]]:
+    """Load CSV records as dictionaries keyed by the log's column names."""
     with path.open(newline="") as handle:
         return list(csv.DictReader(handle))
 
 
 def summarize(rows: list[dict[str, str]]) -> dict[str, dict[str, float]]:
+    """Compute frame, panning, inference, and trial-event metrics by control mode."""
     grouped: dict[int, list[dict[str, str]]] = defaultdict(list)
     for row in rows:
         try:
@@ -35,6 +37,8 @@ def summarize(rows: list[dict[str, str]]) -> dict[str, dict[str, float]]:
         success_times = []
         successes = 0
         failures = 0
+        # Trial event rows are logged without a mode, so these event totals currently
+        # cover the entire CSV and are repeated for each mode's summary.
         for row in rows:
             if row["event"].startswith("success"):
                 successes += 1
@@ -55,6 +59,7 @@ def summarize(rows: list[dict[str, str]]) -> dict[str, dict[str, float]]:
 
 
 def make_figure(summary: dict[str, dict[str, float]], output: Path) -> None:
+    """Write a bar chart comparing median completion time for each summarized mode."""
     names = list(summary)
     if not names:
         return
@@ -76,6 +81,7 @@ def make_figure(summary: dict[str, dict[str, float]], output: Path) -> None:
 
 
 def main() -> None:
+    """Read the selected CSV, print its metrics, and save the comparison figure."""
     parser = argparse.ArgumentParser()
     parser.add_argument("log", nargs="?", default="data/trials.csv")
     parser.add_argument("--figure", default="output/comparison.png")

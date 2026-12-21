@@ -24,16 +24,20 @@ MAP_SIZE = np.array([2400, 1600], dtype=np.int32)
 
 @dataclass
 class Viewport:
+    """Top-left world coordinate and visible dimensions of the map window."""
+
     x: int = 700
     y: int = 400
     width: int = 960
     height: int = 540
 
     def clamp(self) -> None:
+        """Keep the viewport inside the fixed-size world map."""
         self.x = int(np.clip(self.x, 0, MAP_SIZE[0] - self.width))
         self.y = int(np.clip(self.y, 0, MAP_SIZE[1] - self.height))
 
     def screen_to_map(self, px: float, py: float) -> Optional[np.ndarray]:
+        """Convert a viewport-relative point into map coordinates."""
         mx = px + self.x
         my = py + self.y
         if self.x <= mx <= self.x + self.width and self.y <= my <= self.y + self.height:
@@ -42,7 +46,10 @@ class Viewport:
 
 
 class MapDemo:
+    """Own webcam inference, panning policy, rendering, calibration, and trials."""
+
     def __init__(self, args: argparse.Namespace) -> None:
+        """Prepare application components and initialize the default control state."""
         self.args = args
         self.output_dir = Path(args.output)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -75,6 +82,7 @@ class MapDemo:
         self.pose_gate_threshold = np.array([22.0, 16.0])
 
     def edge_direction(self, px: float, py: float) -> np.ndarray:
+        """Return -1/0/+1 per axis according to which edge zones contain the point."""
         zone = self.args.edge_zone
         dx = dy = 0.0
         if px < zone:
@@ -88,6 +96,7 @@ class MapDemo:
         return np.array([dx, dy], dtype=np.float32)
 
     def gaze_screen_point(self) -> Optional[np.ndarray]:
+        """Convert the latest model estimate into viewport pixel coordinates."""
         estimate = self.last_estimate
         if not estimate.valid:
             return None
@@ -95,6 +104,7 @@ class MapDemo:
             np.array([estimate.gaze_x, estimate.gaze_y, estimate.yaw, estimate.pitch, 1.0])
         )
         if mapped is not None:
+            # Calibration features are gaze x/y, head yaw/pitch, and a bias term.
             px = float(np.clip(mapped[0] * self.viewport.width, 0, self.viewport.width))
             py = float(np.clip(mapped[1] * self.viewport.height, 0, self.viewport.height))
             return np.array([px, py])
@@ -103,6 +113,7 @@ class MapDemo:
         return np.array([px, py])
 
     def pose_gate(self) -> tuple[bool, float]:
+        """Report whether head pose is near calibration and a smooth speed multiplier."""
         if not self.calibrator.pose_calibrated:
             return True, 1.0
         dx = abs(self.last_estimate.yaw - self.calibrator.pose_center[0])
@@ -112,13 +123,21 @@ class MapDemo:
         return within, float(np.clip(1.0 - max(0.0, distance - 0.7) * 1.5, 0.0, 1.0))
 
     def pan_for_control(self, mouse_xy: tuple[int, int], dt: float) -> np.ndarray:
+        """Choose a pan velocity from mouse edges or the active gaze policy.
+
+        Mode 1 disables gaze control; mode 2 pans immediately; modes 3 and 4
+        require a stable edge direction for the dwell interval before ramping speed.
+        Mode 4 also blocks gaze panning when head pose leaves its calibrated range.
+        """
         direction = np.zeros(2, dtype=np.float32)
+        px, py = mouse_xy
+        if 0 <= px < self.viewport.width and 0 <= py < self.viewport.height:
+            mouse_direction = self.edge_direction(px, py)
+            if np.any(mouse_direction):
+                # Mouse edge scrolling takes priority in every control mode.
+                return mouse_direction * 420.0
+
         if self.mode == 1:
-            px = mouse_xy[0]
-            py = mouse_xy[1]
-            if 0 <= px < self.viewport.width and 0 <= py < self.viewport.height:
-                direction = self.edge_direction(px, py)
-                direction *= 1.0
             return direction
 
         gaze_point = self.gaze_screen_point()
@@ -146,6 +165,7 @@ class MapDemo:
                     self.dwell_start = now
                 dwell = now - self.dwell_start
                 if dwell >= self.args.dwell:
+                    # Ramp from one-quarter to full pan speed after the dwell delay.
                     ramp = np.clip((dwell - self.args.dwell) / self.args.ramp + 0.25, 0.25, 1.0)
                     direction *= 420.0 * ramp * gate_scale
                 else:
@@ -155,15 +175,16 @@ class MapDemo:
         return direction
 
     def update(self, mouse_xy: tuple[int, int], dt: float) -> None:
+        """Advance the world viewport using the selected control's velocity."""
         pan = self.pan_for_control(mouse_xy, dt)
         self.activation_direction = pan
         if np.any(pan):
-            speed = float(np.linalg.norm(pan))
             self.viewport.x += int(pan[0] * dt)
             self.viewport.y += int(pan[1] * dt)
         self.viewport.clamp()
 
     def render_map(self, frame: np.ndarray) -> None:
+        """Draw the visible map, grid, target, edge zones, and gaze marker."""
         canvas = np.zeros((self.viewport.height, self.viewport.width, 3), dtype=np.uint8)
         canvas[:] = (31, 48, 39)
         scale = 1.0
@@ -202,6 +223,7 @@ class MapDemo:
         frame[0:self.viewport.height, 0:self.viewport.width] = canvas
 
     def render_webcam(self, frame: np.ndarray) -> np.ndarray:
+        """Capture a webcam frame and periodically refresh its gaze/pose estimate."""
         ok, webcam = self.capture.read()
         if not ok:
             webcam = np.zeros((270, 480, 3), dtype=np.uint8)
@@ -210,6 +232,7 @@ class MapDemo:
 
         now = time.monotonic()
         if now - self.last_update >= 1.0 / max(1.0, self.args.update_hz):
+            # Reuse the most recent estimate between inference updates to reduce load.
             started = time.perf_counter()
             self.last_estimate = self.estimator.estimate(webcam)
             self.last_inference_ms = (time.perf_counter() - started) * 1000.0
@@ -228,6 +251,7 @@ class MapDemo:
         return preview
 
     def render_calibration(self, canvas: np.ndarray) -> None:
+        """Show each point in a 3x3 grid and collect one valid estimate per point."""
         if not self.calibration_active:
             return
         cols, rows = 3, 3
@@ -250,6 +274,7 @@ class MapDemo:
                 self.finish_calibration()
 
     def finish_calibration(self) -> None:
+        """Fit gaze-to-screen weights and save them with the mean calibration pose."""
         if len(self.calibration_samples) >= 6:
             xs = np.stack([item[0] for item in self.calibration_samples])
             ys = np.stack([item[1] for item in self.calibration_samples])
@@ -263,12 +288,14 @@ class MapDemo:
         self.calibration_active = False
 
     def start_calibration(self) -> None:
+        """Reset calibration collection and begin at the first grid point."""
         self.calibration_active = True
         self.calibration_index = 0
         self.calibration_start = time.monotonic()
         self.calibration_samples = []
 
     def handle_key(self, key: int, mouse_xy: tuple[int, int]) -> bool:
+        """Apply keyboard controls; return False when the user requests exit."""
         if key == 27:
             return False
         if key == ord("1"):
@@ -290,6 +317,7 @@ class MapDemo:
         return True
 
     def status_text(self) -> str:
+        """Build the short control-mode status shown in the application window."""
         names = {1: "MOUSE EDGE", 2: "DIRECT GAZE", 3: "DWELL/RAMP", 4: "DWELL/RAMP + POSE"}
         gate = ""
         if self.mode == 4:
@@ -298,6 +326,7 @@ class MapDemo:
         return f"{names[self.mode]}{gate}"
 
     def run(self) -> None:
+        """Run the capture, render, update, logging, and input loop until exit."""
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
         cv2.setMouseCallback(WINDOW, lambda event, x, y, _flags, _param: setattr(self, "_mouse_xy", (x, y)) if event == cv2.EVENT_MOUSEMOVE else
                              (self.trial.try_select(np.array([x + self.viewport.x, y + self.viewport.y])) if event == cv2.EVENT_LBUTTONDOWN else None))
@@ -333,6 +362,7 @@ class MapDemo:
 
             self.render_calibration(canvas)
             self.update(mouse_xy, dt)
+            # Log one row per displayed frame, including the latest (possibly reused) estimate.
             self.trial.log_frame(self.mode, self.last_estimate, self.viewport, bool(np.any(self.activation_direction)), self.last_inference_ms)
 
             if self.recording:
@@ -355,6 +385,7 @@ class MapDemo:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Define the command-line options for camera, control timing, logging, and output."""
     parser = argparse.ArgumentParser(description="OpenCV gaze edge-panning demo")
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--edge-zone", type=int, default=90)
@@ -369,6 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    """Parse command-line options and start the interactive demo."""
     args = build_parser().parse_args()
     demo = MapDemo(args)
     demo.run()

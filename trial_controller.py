@@ -12,6 +12,8 @@ from vision import Estimate
 
 
 class TrialController:
+    """Manage a fixed target route and append frame/event records to CSV."""
+
     TARGETS = [
         (350, 350), (2050, 350), (2050, 1250), (350, 1250),
         (1200, 800), (500, 800), (1900, 800), (1200, 300),
@@ -32,6 +34,7 @@ class TrialController:
         self.init_log()
 
     def init_log(self) -> None:
+        """Open the CSV in append mode and create its column header if needed."""
         write_header = not self.log_path.exists() or self.log_path.stat().st_size == 0
         self.log_file = self.log_path.open("a", newline="")
         self.writer = csv.writer(self.log_file)
@@ -44,9 +47,11 @@ class TrialController:
             self.log_file.flush()
 
     def elapsed(self) -> float:
+        """Return seconds elapsed since the current target/trial timer began."""
         return time.monotonic() - self.started
 
     def reset(self) -> None:
+        """Restart the route at target zero and record a reset event."""
         self.target_index = 0
         self.trial_number += 1
         self.started = time.monotonic()
@@ -56,6 +61,7 @@ class TrialController:
         self.log_file.flush()
 
     def next_target(self) -> None:
+        """Advance cyclically to the next map target and restart its timer."""
         self.target_index = (self.target_index + 1) % len(self.targets)
         self.target = self.targets[self.target_index]
         self.started = time.monotonic()
@@ -64,6 +70,7 @@ class TrialController:
         self.log_file.flush()
 
     def try_select(self, map_point: np.ndarray) -> bool:
+        """Record a hit within 50 map pixels; otherwise record an incorrect selection."""
         if np.linalg.norm(map_point - self.target) <= 50:
             elapsed = self.elapsed()
             self.successes += 1
@@ -80,6 +87,7 @@ class TrialController:
 
     def log_frame(self, mode: int, estimate: Estimate, viewport, pan_active: bool,
                   inference_ms: float) -> None:
+        """Append the current model estimate, viewport, mode, and panning state."""
         if pan_active and not self.last_pan:
             self.pan_activation_count += 1
         self.last_pan = pan_active
