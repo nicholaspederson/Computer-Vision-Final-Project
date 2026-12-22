@@ -83,9 +83,12 @@ class QuadraticCalibrator:
             raise ValueError("Calibration weights must contain only finite values")
         self.weight = weight
 
-    def map(self, gaze_point: np.ndarray) -> Optional[np.ndarray]:
-        """Map one raw normalized gaze point to a clipped screen coordinate."""
+    def map(
+        self, gaze_point: np.ndarray, clip: bool = True
+    ) -> Optional[np.ndarray]:
+        """Map one raw normalized gaze point to a screen coordinate."""
         if self.weight is None:
             return None
         design = self._design_matrix(gaze_point)
-        return np.clip(design @ self.weight, 0.0, 1.0)
+        mapped = design @ self.weight
+        return np.clip(mapped, 0.0, 1.0) if clip else mapped

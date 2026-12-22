@@ -4,6 +4,7 @@ import csv
 import unittest
 import tempfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -13,7 +14,11 @@ from analysis import make_figure, summarize
 from calibration import AffineCalibrator, QuadraticCalibrator
 from collect_gaze_data import render_target_screen
 from gaze_model import GazeCNN, grid_target
-from gaze_control import GazeAccuracyDemo
+from gaze_control import (
+    GazeAccuracyDemo,
+    choose_pan_direction,
+    edge_pan_direction,
+)
 from train_gaze_model import load_dataset, split_training_validation
 from trial_controller import TrialController
 from vision import Estimate, WebcamCNNEstimator, crop_eye_image
@@ -91,6 +96,86 @@ class KnownTargetTests(unittest.TestCase):
         self.assertEqual(trial.valid_samples, 0)
 
 
+class PanningTests(unittest.TestCase):
+    """Check panning mode selection and its inside/outside edge bands."""
+
+    def test_edge_band_starts_inside_and_extends_outside_viewport(self):
+        width, height = 1440, 540
+
+        np.testing.assert_array_equal(
+            edge_pan_direction((10, height / 2), width, height), [-1.0, 0.0]
+        )
+        np.testing.assert_array_equal(
+            edge_pan_direction((-50, height / 2), width, height), [-1.0, 0.0]
+        )
+        np.testing.assert_array_equal(
+            edge_pan_direction((width - 10, height / 2), width, height),
+            [1.0, 0.0],
+        )
+        np.testing.assert_array_equal(
+            edge_pan_direction((width + 50, height / 2), width, height),
+            [1.0, 0.0],
+        )
+        np.testing.assert_array_equal(
+            edge_pan_direction((-51, height / 2), width, height), [0.0, 0.0]
+        )
+        np.testing.assert_array_equal(
+            edge_pan_direction((width + 51, height / 2), width, height),
+            [0.0, 0.0],
+        )
+
+    def test_mouse_and_gaze_can_each_trigger_panning(self):
+        width, height = 1440, 540
+        gaze_point = np.array([width - 5, height / 2])
+
+        gaze_direction = choose_pan_direction(
+            (width // 2, height // 2), gaze_point, width, height
+        )
+        mouse_direction = choose_pan_direction(
+            (5, height // 2), None, width, height
+        )
+        active_mouse_direction = choose_pan_direction(
+            (5, height // 2), gaze_point, width, height
+        )
+
+        np.testing.assert_array_equal(mouse_direction, [-1.0, 0.0])
+        np.testing.assert_array_equal(gaze_direction, [1.0, 0.0])
+        np.testing.assert_array_equal(active_mouse_direction, [-1.0, 0.0])
+
+    def test_panning_updates_viewport_from_mouse_and_gaze(self):
+        demo = GazeAccuracyDemo.__new__(GazeAccuracyDemo)
+        demo.screen_width = 1440
+        demo.screen_height = 540
+        demo.pan_x = 480
+        demo.pan_y = 530
+        demo.last_estimate = Estimate()
+        demo.calibrator = QuadraticCalibrator()
+
+        demo.update_panning((5, 270), 0.5)
+        self.assertEqual(demo.pan_x, 270)
+
+        demo.last_estimate = Estimate(gaze_x=1.0, gaze_y=0.5, valid=True)
+        demo.update_panning((720, 270), 0.5)
+        self.assertEqual(demo.pan_x, 480)
+
+    def test_p_key_toggles_panning_mode_without_changing_other_controls(self):
+        demo = GazeAccuracyDemo.__new__(GazeAccuracyDemo)
+        demo.panning_mode = False
+        demo.calibration_active = True
+        demo.last_pan_direction = np.zeros(2, dtype=np.float32)
+        demo.trial = Mock()
+        demo.last_estimate = Estimate(gaze_x=0.1, gaze_y=0.2, valid=True)
+
+        self.assertTrue(demo.handle_key(ord("p")))
+        self.assertTrue(demo.panning_mode)
+        self.assertFalse(demo.calibration_active)
+
+        self.assertTrue(demo.handle_key(ord("p")))
+        self.assertFalse(demo.panning_mode)
+        demo.trial.begin.assert_called_once()
+        self.assertFalse(demo.last_estimate.valid)
+
+
 class CalibrationTests(unittest.TestCase):
     """Check that fitted calibration maps inputs to a normalized screen point."""
 
@@ -123,6 +208,15 @@ class CalibrationTests(unittest.TestCase):
         calibrator.load_weight(weight)
 
         np.testing.assert_allclose(calibrator.map(np.array([0.25, 0.5])), [0.3, 0.55])
+
+    def test_quadratic_calibrator_can_extrapolate_for_panning(self):
+        calibrator = QuadraticCalibrator()
+        calibrator.load_weight(np.array([[1.1, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]))
+
+        point = np.array([1.0, 0.5])
+
+        np.testing.assert_allclose(calibrator.map(point), [1.0, 0.5])
+        np.testing.assert_allclose(calibrator.map(point, clip=False), [1.1, 0.5])
 
     def test_calibration_fit_uses_per_target_medians(self):
         with tempfile.TemporaryDirectory() as temporary_dir:

@@ -20,6 +20,49 @@ CANVAS_WIDTH = 1440
 CANVAS_HEIGHT = 810
 TARGET_AREA_HEIGHT = 540
 WEBCAM_SIZE = (480, 270)
+PAN_WORLD_WIDTH = 2400
+PAN_WORLD_HEIGHT = 1600
+PAN_TRIGGER_INSIDE_PX = 10
+PAN_TRIGGER_OUTSIDE_PX = 50
+PAN_SPEED_PX_PER_SECOND = 420.0
+
+
+def edge_pan_direction(
+    point: tuple[float, float] | np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Return a pan direction when a point is within the extended edge bands."""
+    px, py = float(point[0]), float(point[1])
+    direction = np.zeros(2, dtype=np.float32)
+    if not (
+        -PAN_TRIGGER_OUTSIDE_PX <= px <= width + PAN_TRIGGER_OUTSIDE_PX
+        and -PAN_TRIGGER_OUTSIDE_PX <= py <= height + PAN_TRIGGER_OUTSIDE_PX
+    ):
+        return direction
+
+    if px <= PAN_TRIGGER_INSIDE_PX:
+        direction[0] = -1.0
+    elif px >= width - PAN_TRIGGER_INSIDE_PX:
+        direction[0] = 1.0
+    if py <= PAN_TRIGGER_INSIDE_PX:
+        direction[1] = -1.0
+    elif py >= height - PAN_TRIGGER_INSIDE_PX:
+        direction[1] = 1.0
+    return direction
+
+
+def choose_pan_direction(
+    mouse_point: tuple[float, float],
+    gaze_point: Optional[np.ndarray],
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Use mouse edge input when active, otherwise fall back to gaze."""
+    direction = edge_pan_direction(mouse_point, width, height)
+    if np.any(direction) or gaze_point is None:
+        return direction
+    return edge_pan_direction(gaze_point, width, height)
 
 
 class GazeAccuracyDemo:
@@ -31,6 +74,11 @@ class GazeAccuracyDemo:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.screen_width = CANVAS_WIDTH
         self.screen_height = TARGET_AREA_HEIGHT
+        self.pan_x = (PAN_WORLD_WIDTH - self.screen_width) // 2
+        self.pan_y = (PAN_WORLD_HEIGHT - self.screen_height) // 2
+        self.panning_mode = False
+        self.last_pan_direction = np.zeros(2, dtype=np.float32)
+        self.mouse_position = (self.screen_width // 2, self.screen_height // 2)
         self.calibrator = QuadraticCalibrator()
         self.estimator = WebcamCNNEstimator(args.model)
         calibration_path = self.output_dir / "cnn_calibration.npz"
@@ -70,16 +118,34 @@ class GazeAccuracyDemo:
             else ""
         )
 
-    def gaze_screen_point(self) -> Optional[np.ndarray]:
+    def gaze_screen_point(self, allow_outside: bool = False) -> Optional[np.ndarray]:
         """Map the latest valid estimate to pixels in the target area."""
         estimate = self.last_estimate
         if not estimate.valid:
             return None
-        mapped = self.calibrator.map(np.array([estimate.gaze_x, estimate.gaze_y]))
+        mapped = self.calibrator.map(
+            np.array([estimate.gaze_x, estimate.gaze_y]), clip=not allow_outside
+        )
         if mapped is None:
             mapped = np.array([estimate.gaze_x, estimate.gaze_y])
-        px = float(np.clip(mapped[0] * self.screen_width, 0, self.screen_width))
-        py = float(np.clip(mapped[1] * self.screen_height, 0, self.screen_height))
+        if allow_outside:
+            px = float(
+                np.clip(
+                    mapped[0] * self.screen_width,
+                    -PAN_TRIGGER_OUTSIDE_PX,
+                    self.screen_width + PAN_TRIGGER_OUTSIDE_PX,
+                )
+            )
+            py = float(
+                np.clip(
+                    mapped[1] * self.screen_height,
+                    -PAN_TRIGGER_OUTSIDE_PX,
+                    self.screen_height + PAN_TRIGGER_OUTSIDE_PX,
+                )
+            )
+        else:
+            px = float(np.clip(mapped[0] * self.screen_width, 0, self.screen_width))
+            py = float(np.clip(mapped[1] * self.screen_height, 0, self.screen_height))
         return np.array([px, py], dtype=np.float32)
 
     def render_map(self, frame: np.ndarray) -> None:
@@ -129,6 +195,102 @@ class GazeAccuracyDemo:
             1,
         )
         frame[0:self.screen_height, 0:self.screen_width] = canvas
+
+    def render_panning_map(
+        self, frame: np.ndarray, mouse_xy: tuple[int, int]
+    ) -> None:
+        """Render a pannable map grid and edge bands in the target viewport."""
+        canvas = np.full(
+            (self.screen_height, self.screen_width, 3), (31, 48, 39), dtype=np.uint8
+        )
+        grid = 120
+        x0 = -self.pan_x % grid
+        y0 = -self.pan_y % grid
+        for x in range(int(x0), self.screen_width, grid):
+            cv2.line(canvas, (x, 0), (x, self.screen_height), (46, 68, 56), 1)
+        for y in range(int(y0), self.screen_height, grid):
+            cv2.line(canvas, (0, y), (self.screen_width, y), (46, 68, 56), 1)
+
+        landmarks = (
+            (260, 260, "A"),
+            (880, 340, "B"),
+            (1660, 280, "C"),
+            (480, 1120, "D"),
+            (1880, 1240, "E"),
+        )
+        for world_x, world_y, label in landmarks:
+            x, y = world_x - self.pan_x, world_y - self.pan_y
+            if 0 <= x < self.screen_width and 0 <= y < self.screen_height:
+                cv2.circle(canvas, (x, y), 22, (15, 20, 20), -1)
+                cv2.circle(canvas, (x, y), 15, (210, 190, 100), 2)
+                cv2.putText(
+                    canvas,
+                    label,
+                    (x - 5, y + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (230, 230, 230),
+                    1,
+                )
+
+        band = PAN_TRIGGER_INSIDE_PX
+        overlay = canvas.copy()
+        cv2.rectangle(overlay, (0, 0), (band - 1, self.screen_height - 1), (40, 40, 160), -1)
+        cv2.rectangle(overlay, (self.screen_width - band, 0), (self.screen_width - 1, self.screen_height - 1), (40, 40, 160), -1)
+        cv2.rectangle(overlay, (0, 0), (self.screen_width - 1, band - 1), (40, 40, 160), -1)
+        cv2.rectangle(overlay, (0, self.screen_height - band), (self.screen_width - 1, self.screen_height - 1), (40, 40, 160), -1)
+        cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0, canvas)
+
+        gaze = self.gaze_screen_point(allow_outside=True)
+        if gaze is not None and 0 <= gaze[0] < self.screen_width and 0 <= gaze[1] < self.screen_height:
+            cv2.circle(canvas, (int(gaze[0]), int(gaze[1])), 9, (255, 255, 255), 2)
+            cv2.circle(canvas, (int(gaze[0]), int(gaze[1])), 3, (255, 100, 100), -1)
+        mx, my = mouse_xy
+        if 0 <= mx < self.screen_width and 0 <= my < self.screen_height:
+            cv2.circle(canvas, (mx, my), 5, (80, 255, 80), 1)
+
+        cv2.putText(
+            canvas,
+            "PANNING MODE  |  Move mouse or gaze to an edge",
+            (18, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (230, 230, 230),
+            1,
+        )
+        cv2.putText(
+            canvas,
+            f"Map position {self.pan_x}, {self.pan_y}",
+            (18, 55),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (190, 210, 190),
+            1,
+        )
+        frame[0:self.screen_height, 0:self.screen_width] = canvas
+
+    def update_panning(self, mouse_xy: tuple[int, int], dt: float) -> None:
+        """Pan the map using either mouse or gaze position near a viewport edge."""
+        self.last_pan_direction = choose_pan_direction(
+            mouse_xy,
+            self.gaze_screen_point(allow_outside=True),
+            self.screen_width,
+            self.screen_height,
+        )
+        self.pan_x = int(
+            np.clip(
+                self.pan_x + self.last_pan_direction[0] * PAN_SPEED_PX_PER_SECOND * dt,
+                0,
+                PAN_WORLD_WIDTH - self.screen_width,
+            )
+        )
+        self.pan_y = int(
+            np.clip(
+                self.pan_y + self.last_pan_direction[1] * PAN_SPEED_PX_PER_SECOND * dt,
+                0,
+                PAN_WORLD_HEIGHT - self.screen_height,
+            )
+        )
 
     def render_webcam(self) -> np.ndarray:
         """Capture a webcam frame and periodically refresh its gaze estimate."""
@@ -252,12 +414,20 @@ class GazeAccuracyDemo:
         """Apply keyboard controls; return False when the user requests exit."""
         if key == 27:
             return False
-        if key == ord("c"):
+        if key in (ord("p"), ord("P")):
+            self.panning_mode = not self.panning_mode
+            self.last_pan_direction = np.zeros(2, dtype=np.float32)
+            if self.panning_mode:
+                self.calibration_active = False
+            else:
+                self.trial.begin()
+                self.last_estimate = Estimate()
+        elif key == ord("c") and not self.panning_mode:
             self.start_calibration()
-        elif key == ord("r"):
+        elif key == ord("r") and not self.panning_mode:
             self.trial.reset()
             self.last_estimate = Estimate()
-        elif key == ord("n"):
+        elif key == ord("n") and not self.panning_mode:
             self.trial.next_target()
             self.last_estimate = Estimate()
         elif key == ord("v"):
@@ -267,6 +437,54 @@ class GazeAccuracyDemo:
     def render_status(self, canvas: np.ndarray) -> None:
         """Show the active target and current on-screen error."""
         panel_x = WEBCAM_SIZE[0] + 20
+        if self.panning_mode:
+            cv2.putText(
+                canvas,
+                "PANNING MODE",
+                (panel_x, 575),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (180, 255, 180),
+                2,
+            )
+            cv2.putText(
+                canvas,
+                "Mouse or gaze edge panning",
+                (panel_x, 605),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (230, 230, 230),
+                1,
+            )
+            cv2.putText(
+                canvas,
+                f"Threshold: {PAN_TRIGGER_INSIDE_PX}px inside to {PAN_TRIGGER_OUTSIDE_PX}px outside",
+                (panel_x, 635),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (220, 220, 220),
+                1,
+            )
+            cv2.putText(
+                canvas,
+                f"Pan direction: {self.last_pan_direction[0]:+.0f}, {self.last_pan_direction[1]:+.0f}",
+                (panel_x, 665),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (220, 220, 220),
+                1,
+            )
+            cv2.putText(
+                canvas,
+                "P Return to accuracy  V Record  Esc Quit",
+                (panel_x, 695),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (220, 220, 220),
+                1,
+            )
+            return
+
         target_number = self.trial.target_index + 1
         gaze = self.gaze_screen_point()
         cv2.putText(
@@ -313,7 +531,7 @@ class GazeAccuracyDemo:
         )
         cv2.putText(
             canvas,
-            "N Next after fixation  R Reset  C Calibrate  V Record  Esc Quit",
+            "N Next after fixation  R Reset  C Calibrate  P Pan  V Record  Esc Quit",
             (panel_x, 725),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
@@ -334,7 +552,14 @@ class GazeAccuracyDemo:
     def run(self) -> None:
         """Run the target display, gaze estimate, and frame-logging loop."""
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+        cv2.setMouseCallback(
+            WINDOW,
+            lambda event, x, y, _flags, _param: setattr(self, "mouse_position", (x, y))
+            if event == cv2.EVENT_MOUSEMOVE
+            else None,
+        )
         self.trial.begin()
+        clock = time.perf_counter()
         initial_canvas = np.zeros((CANVAS_HEIGHT, CANVAS_WIDTH, 3), dtype=np.uint8)
         self.render_map(initial_canvas)
         cv2.rectangle(
@@ -348,8 +573,15 @@ class GazeAccuracyDemo:
         cv2.imshow(WINDOW, initial_canvas)
         cv2.waitKey(1)
         while True:
+            now = time.perf_counter()
+            dt = min(0.05, now - clock)
+            clock = now
             canvas = np.zeros((CANVAS_HEIGHT, CANVAS_WIDTH, 3), dtype=np.uint8)
-            self.render_map(canvas)
+            if self.panning_mode:
+                self.update_panning(self.mouse_position, dt)
+                self.render_panning_map(canvas, self.mouse_position)
+            else:
+                self.render_map(canvas)
             webcam = self.render_webcam()
             canvas[TARGET_AREA_HEIGHT:CANVAS_HEIGHT, 0:WEBCAM_SIZE[0]] = webcam
             panel_x = WEBCAM_SIZE[0]
@@ -361,8 +593,13 @@ class GazeAccuracyDemo:
                 -1,
             )
             self.render_status(canvas)
-            self.render_calibration(canvas)
-            if self.new_estimate and self.trial.elapsed() >= self.args.settle_seconds:
+            if not self.panning_mode:
+                self.render_calibration(canvas)
+            if (
+                not self.panning_mode
+                and self.new_estimate
+                and self.trial.elapsed() >= self.args.settle_seconds
+            ):
                 self.trial.log_frame(
                     self.last_estimate, self.gaze_screen_point(), self.last_inference_ms
                 )
