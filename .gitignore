@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+data/gaze_dataset/
+output/gaze_cnn.pt
+output/cnn_calibration.npz
+output/recording_*.avi
